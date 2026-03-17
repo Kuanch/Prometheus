@@ -68,6 +68,114 @@ NVIDIA Sparse Tensor Cores decode the 2-bit metadata to skip the zero multiplica
 
 ---
 
+## CUTLASS Tile-Size Benchmark (`gemm_cutlass.cu`)
+
+### What it does
+
+Benchmarks 17 CUTLASS GEMM configurations (A–Q) against cuBLAS at M=N=K=4096, across three operator classes on A6000 (SM86):
+
+| Class | Instruction | Configs | Peak (A6000) |
+|-------|------------|---------|--------------|
+| SIMT FP32 | 1×1×1 (CUDA cores) | B–E | ~38.7 TFLOPS |
+| TF32 Tensor Core | 16×8×8 (mma.sync) | F–I | ~77.4 TFLOPS |
+| FP16 Tensor Core | 16×8×16 (mma.sync) | J–Q | ~312 TFLOPS |
+
+Each config uses a different ThreadblockShape (the output tile per block) and WarpShape (the output tile per warp), letting you see how tile dimensions affect throughput, occupancy, and correctness.
+
+### Key design choices
+
+- **Pedantic FP32 baseline** — `CUBLAS_COMPUTE_32F_PEDANTIC` forces true IEEE FP32 (Ampere's `cublasSgemm` silently uses TF32 by default)
+- **`can_implement()` guard** — validates problem/tile compatibility before launch
+- **`static_assert`** on `__half` / `cutlass::half_t` size for safe `reinterpret_cast`
+- **K=64 FP16 variants** (configs P, Q) — trade pipeline depth (2 stages) for larger K tile, yielding more operand reuse
+
+### Prerequisites
+
+CUTLASS is header-only; clone it inside the container:
+
+```bash
+docker compose run --rm gpu-lab bash -c \
+  "git clone https://github.com/NVIDIA/cutlass.git /workspace/cutlass"
+```
+
+### Compile & run
+
+```bash
+# A6000 (Ampere SM86)
+docker compose run --rm gpu-lab bash -c \
+  "nvcc -o /output/gemm_cutlass \
+        /workspace/kernels/gemm/gemm_cutlass.cu \
+        -I/workspace/cutlass/include -lcublas -O2 \
+        --expt-relaxed-constexpr -arch=sm_86 \
+   && /output/gemm_cutlass"
+
+# RTX 4060 Laptop (Ada SM89) — change arch flag
+docker compose run --rm gpu-lab bash -c \
+  "nvcc -o /output/gemm_cutlass \
+        /workspace/kernels/gemm/gemm_cutlass.cu \
+        -I/workspace/cutlass/include -lcublas -O2 \
+        --expt-relaxed-constexpr -arch=sm_89 \
+   && /output/gemm_cutlass"
+```
+
+### Profile
+
+```bash
+# Nsight Systems (timeline)
+docker compose run --rm gpu-lab \
+  nsys profile -o /output/gemm_cutlass /output/gemm_cutlass
+
+# Nsight Compute (per-kernel counters)
+docker compose run --rm gpu-lab \
+  ncu --set basic -o /output/gemm_cutlass_ncu /output/gemm_cutlass
+```
+
+### Tile configurations
+
+**SIMT FP32** (2-stage pipeline, SMEM = (TB_M×TB_K + TB_K×TB_N) × 4B × 2):
+
+| Config | ThreadblockShape | WarpShape | Warps | SMEM |
+|--------|-----------------|-----------|-------|------|
+| B | 64×64×8 | 32×32×8 | 4 | 8 KB |
+| C | 128×64×8 | 64×32×8 | 4 | 12 KB |
+| D | 128×128×8 | 64×32×8 | 8 | 16 KB |
+| E | 256×128×8 | 64×64×8 | 8 | 24 KB |
+
+**TF32 Tensor Core** (3-stage unless SMEM exceeds 100 KB):
+
+| Config | ThreadblockShape | WarpShape | Warps | SMEM | Stages |
+|--------|-----------------|-----------|-------|------|--------|
+| F | 64×64×32 | 32×32×32 | 4 | 48 KB | 3 |
+| G | 128×64×32 | 64×32×32 | 4 | 72 KB | 3 |
+| H | 128×128×32 | 64×64×32 | 4 | 96 KB | 3 |
+| I | 256×128×32 | 64×64×32 | 8 | 96 KB | 2 |
+
+**FP16 Tensor Core** (SMEM = half of TF32 at same tile):
+
+| Config | ThreadblockShape | WarpShape | Warps | SMEM | Stages | Note |
+|--------|-----------------|-----------|-------|------|--------|------|
+| L | 64×64×32 | 32×32×32 | 4 | 24 KB | 3 | |
+| M | 128×128×32 | 64×64×32 | 4 | 48 KB | 3 | |
+| N | 128×256×32 | 64×64×32 | 8 | 72 KB | 3 | |
+| O | 256×128×32 | 64×64×32 | 8 | 72 KB | 3 | |
+| P | 128×128×64 | 64×64×64 | 4 | 64 KB | 2 | K=64 |
+| Q | 256×128×64 | 64×64×64 | 8 | 96 KB | 2 | K=64 |
+
+### Adding a new tile size
+
+1. Define a type alias at the top of `gemm_cutlass.cu`:
+   ```cpp
+   using FP16_MxN = FP16Gemm<TB_M, TB_N, TB_K, W_M, W_N, W_K, Stages>;
+   ```
+2. Add a scoped benchmark block following the existing pattern (copy-paste any L–Q block)
+3. Constraints:
+   - `WarpShape` must evenly divide `ThreadblockShape` in M and N
+   - `WarpShape_K == ThreadblockShape_K`
+   - Threads/block = warps × 32 ≤ 1024
+   - SMEM ≤ 100 KB (SM86)
+
+---
+
 ## cuBLAS SGEMM Profiling — RTX 4060 Laptop (Ada Lovelace, SM89)
 
 ## Setup
